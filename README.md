@@ -172,6 +172,12 @@ graph TD
 
 ## 🚀 Local Installation Guide
 
+1. **Clone the workspace**:
+   ```bash
+   git clone -b main https://github.com/Srilathasamantapudi/SentinelOps.git
+   cd SentinelOps
+   ```
+
 ### Option A: Running with Docker Compose (Recommended)
 This runs the full stack (Frontend, Backend, Database, Prometheus, Alertmanager, Loki, Promtail) in the background.
 
