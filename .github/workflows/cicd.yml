@@ -1,0 +1,150 @@
+name: SentinelOps CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-run-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f backend/requirements.txt ]; then pip install -r backend/requirements.txt; fi
+          pip install pytest flake8
+
+      - name: Run Python linter (flake8)
+        run: |
+          # stop the build if there are Python syntax errors or undefined names
+          flake8 backend --count --select=E9,F63,F7,F82 --show-source --statistics
+          # exit-zero treats all errors as warnings
+          flake8 backend --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+
+      - name: Run Backend unit tests (pytest)
+        run: |
+          cd backend
+          pytest --maxfail=2 -v
+
+  test-frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: 18
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Node modules
+        run: |
+          cd frontend
+          npm ci
+
+      - name: Run compilation check
+        run: |
+          cd frontend
+          npm run build
+
+  build-push:
+    needs: [test-backend, test-frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Log in to AWS ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Build and Push Backend Image
+        uses: docker/build-push-action@v4
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/sentinelops-backend:latest
+            ${{ steps.login-ecr.outputs.registry }}/sentinelops-backend:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and Push Frontend Image
+        uses: docker/build-push-action@v4
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/sentinelops-frontend:latest
+            ${{ steps.login-ecr.outputs.registry }}/sentinelops-frontend:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v3
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Connect to EKS Cluster
+        run: |
+          aws eks update-kubeconfig --name sentinelops-cluster --region us-east-1
+
+      - name: Deploy Kubernetes WORKLOADS
+        run: |
+          # Fetch dynamic ECR Registry URL from secret
+          ECR_REGISTRY=${{ secrets.AWS_ECR_REGISTRY }}
+          
+          # Rollout new image tags to deployments
+          kubectl set image deployment/sentinelops-backend backend=${ECR_REGISTRY}/sentinelops-backend:${{ github.sha }} -n sentinelops
+          kubectl set image deployment/sentinelops-frontend frontend=${ECR_REGISTRY}/sentinelops-frontend:${{ github.sha }} -n sentinelops
+
+      - name: Validate Backend Rollout and Auto-Rollback
+        run: |
+          echo "Verifying backend rollout deployment..."
+          kubectl rollout status deployment/sentinelops-backend -n sentinelops --timeout=300s || {
+            echo "Backend deployment rollout failed! Initiating SRE rollback sequence..."
+            kubectl rollout undo deployment/sentinelops-backend -n sentinelops
+            exit 1
+          }
+
+      - name: Validate Frontend Rollout and Auto-Rollback
+        run: |
+          echo "Verifying frontend rollout deployment..."
+          kubectl rollout status deployment/sentinelops-frontend -n sentinelops --timeout=300s || {
+            echo "Frontend deployment rollout failed! Initiating SRE rollback sequence..."
+            kubectl rollout undo deployment/sentinelops-frontend -n sentinelops
+            exit 1
+          }

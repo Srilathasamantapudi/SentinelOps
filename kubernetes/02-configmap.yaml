@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sentinelops-configmap
+  namespace: sentinelops
+data:
+  jwt-algorithm: "HS256"
+  access-token-expire-minutes: "11520"
+  environment: "production"
+  database-host: "sentinelops-db"
+  database-port: "5432"
+  vite-api-url: "/api/v1"
